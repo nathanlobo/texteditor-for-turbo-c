@@ -38,6 +38,7 @@ class AppSettings:
     window_geometry: str = ""
     window_display_mode: str = "normal"
     show_output_in_fullscreen: bool = True
+    auto_update: bool = True
     zoom_level: int = 0
     theme_mode: str = "light"
 
@@ -58,6 +59,12 @@ class AppSettings:
         if theme_mode not in {"light", "dark"}:
             theme_mode = "light"
 
+        auto_update_value = data.get("auto_update", True)
+        if isinstance(auto_update_value, str):
+            auto_update = auto_update_value.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            auto_update = bool(auto_update_value)
+
         return cls(
             dosbox_exe=data.get("dosbox_exe", ""),
             turboc_root=data.get("turboc_root", ""),
@@ -65,6 +72,7 @@ class AppSettings:
             window_geometry=data.get("window_geometry", ""),
             window_display_mode=data.get("window_display_mode", "normal"),
             show_output_in_fullscreen=data.get("show_output_in_fullscreen", True),
+            auto_update=auto_update,
             zoom_level=zoom_level,
             theme_mode=theme_mode,
         )
@@ -87,9 +95,11 @@ class AppSettings:
         if not self.turboc_root and self.dosbox_exe and not dosbox.exists():
             errors.append("DOSBox executable path does not exist.")
 
-        if not self.project_root:
-            errors.append("Project root path is required.")
-        elif not project.exists() or not project.is_dir():
-            errors.append("Project root directory is invalid.")
+        # Only validate project root once Turbo C root is provided.
+        if self.turboc_root:
+            if not self.project_root:
+                errors.append("Project root path is required.")
+            elif not project.exists() or not project.is_dir():
+                errors.append("Project root directory is invalid.")
 
         return errors

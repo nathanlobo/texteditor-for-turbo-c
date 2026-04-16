@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import sys
 import threading
 import traceback
@@ -15,10 +16,12 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from src.app.config.storage import SettingsStorage
     from src.app.resources import asset_path
+    from src.app.services.error_handler import ERROR_HANDLER
     from src.app.ui.main_window import MainWindow
 else:
     from .config.storage import SettingsStorage
     from .resources import asset_path
+    from .services.error_handler import ERROR_HANDLER
     from .ui.main_window import MainWindow
 
 
@@ -68,11 +71,32 @@ def _report_fatal_error(details: str = "") -> None:
         sys.stderr.write(f"{details}\n")
 
 
+def _report_nonfatal_error(title: str, details: str = "") -> None:
+    app = QApplication.instance()
+    if app is None:
+        return
+
+    try:
+        message_box = QMessageBox()
+        message_box.setIcon(QMessageBox.Icon.Warning)
+        message_box.setWindowTitle("Turbo C Editor")
+        message_box.setText(title)
+        message_box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        if details:
+            message_box.setDetailedText(details)
+        if not app.windowIcon().isNull():
+            message_box.setWindowIcon(app.windowIcon())
+        message_box.exec()
+    except Exception:
+        pass
+
+
 def _handle_unhandled_exception(exc_type, exc_value, exc_traceback) -> None:
     if issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
         sys.__excepthook__(exc_type, exc_value, exc_traceback)
         return
 
+    ERROR_HANDLER.log_exception("Unhandled exception", exc_type, exc_value, exc_traceback)
     _report_fatal_error(_format_exception_details(exc_value))
 
 
@@ -85,9 +109,11 @@ def _handle_qt_message(message_type: QtMsgType, context, message: str) -> None:
         return
 
     if message_type in {QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg}:
+        ERROR_HANDLER.report_message(logging.ERROR, f"Qt critical: {message}")
         _report_fatal_error(message)
         return
 
+    ERROR_HANDLER.report_message(logging.INFO, f"Qt message: {message}")
     sys.stderr.write(f"{message}\n")
 
 
@@ -96,6 +122,7 @@ class TurboCApplication(QApplication):
         try:
             return super().notify(receiver, event)
         except Exception as exception:
+            ERROR_HANDLER.report_nonfatal("Qt notify exception", exception)
             _report_fatal_error(_format_exception_details(exception))
             return False
 
@@ -135,6 +162,7 @@ def _should_show_loading_splash() -> bool:
 
 
 def main() -> int:
+    ERROR_HANDLER.initialize(fatal_callback=_report_fatal_error)
     qInstallMessageHandler(_handle_qt_message)
     sys.excepthook = _handle_unhandled_exception
     threading.excepthook = _handle_thread_exception
@@ -165,6 +193,10 @@ def main() -> int:
         window = MainWindow()
         if app_icon_path.exists():
             window.setWindowIcon(app.windowIcon())
+
+        # Run first-time setup prompt before showing the main interface.
+        window._prompt_for_missing_startup_paths()
+
         app.aboutToQuit.connect(window.shutdown)
         window.show()
         if splash is not None:

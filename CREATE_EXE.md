@@ -1,33 +1,73 @@
-# Creating a .exe
+# Build, Package, and Install
 
-The quickest and most reliable way to package this app as a Windows executable is to use PyInstaller in `onedir` mode.
+This project uses PyInstaller in onedir mode for faster startup and safer in-place updates.
 
-## Steps
+## Local Build
 
-1. Install PyInstaller:
+1. Install dependencies:
 
 ```powershell
+python -m pip install -r requirements.txt
 python -m pip install pyinstaller
 ```
 
-2. Build the app:
+2. Build the application:
 
 ```powershell
-python -m PyInstaller --noconfirm --clean --onedir --windowed --name "Turbo C Editor" --icon src/app/assets/dos-codinx.ico --add-data "src/app/assets;src/app/assets" src/app/main.py
+pyinstaller --noconfirm --clean TurboCEditor.spec
 ```
 
-## Output
-
-The executable will be created at:
+3. Output folder:
 
 ```text
-dist/Turbo C Editor/Turbo C Editor.exe
+dist/TurboCEditor/
 ```
 
-## Notes
+The executable is:
 
-- `onedir` is usually the best choice for PySide6 apps because it is more reliable than `onefile`.
-- This packages the Python app only.
-- DOSBox and Turbo C still need to be present separately unless you bundle them into your app distribution as well.
-- The build uses `src/app/assets/dos-codinx.ico` for the Windows app/taskbar icon. The in-app logo still comes from `src/app/assets/icon.png`.
-- Windows will still append `.exe` because that is the file extension, but the spaced `--name` keeps the displayed app name cleaner.
+```text
+dist/TurboCEditor/TurboCEditor.exe
+```
+
+## Install Location
+
+For auto-updates to work, install the built folder to:
+
+```text
+%LOCALAPPDATA%/Programs/TurboCEditor
+```
+
+You can do that with:
+
+```powershell
+./scripts/install_to_localappdata.ps1
+```
+
+## Release Package
+
+Create a zip that can be uploaded to GitHub Releases:
+
+```powershell
+Compress-Archive -Path "dist/TurboCEditor/*" -DestinationPath "TurboCEditor-win64.zip" -Force
+```
+
+## CI Release Workflow
+
+The GitHub Actions workflow at .github/workflows/release.yml is triggered by pushing tags that start with v (example: v1.2.0).
+It builds in onedir mode, zips the dist directory, signs the zip with Ed25519, and uploads both files to the GitHub Release:
+
+- TurboCEditor-win64.zip
+- TurboCEditor-win64.zip.sig
+
+The workflow expects a GitHub secret named UPDATE_SIGNING_PRIVATE_KEY.
+That secret must contain the Ed25519 private key in base64 (32-byte raw private key).
+
+The app verifies signatures using TURBOCEDITOR_UPDATE_PUBLIC_KEY.
+Set this environment variable to the matching Ed25519 public key in base64 (32-byte raw public key) before running the packaged app.
+
+Example PowerShell for local launch:
+
+```powershell
+$env:TURBOCEDITOR_UPDATE_PUBLIC_KEY = "<base64-public-key>"
+./dist/TurboCEditor/TurboCEditor.exe
+```

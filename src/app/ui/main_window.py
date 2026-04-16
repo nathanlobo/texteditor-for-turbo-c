@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import os
 import subprocess
+import sys
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -30,6 +32,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QToolButton,
     QTreeView,
+    QTextBrowser,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -41,7 +44,9 @@ from ..domain.models import Severity
 from ..resources import asset_path
 from ..services.diagnostics_parser import parse_diagnostics
 from ..services.dosbox_service import DosBoxService
+from ..services.error_handler import ERROR_HANDLER
 from ..services.turboc_service import TurboCService
+from ..services.update_manager import UpdateManager
 from .file_icon_provider import ExtensionIconProvider
 from .syntax_highlighter import CFamilySyntaxHighlighter
 
@@ -187,6 +192,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Turbo C Editor")
         self._about_version = "1.0.0"
+        self._pending_update_version: str | None = None
+        self._update_ready = False
+        self._update_check_failed_this_session = False
+        self._suppress_update_dialog_this_session = False
         self.resize(1440, 900)
 
         self._storage = SettingsStorage()
@@ -216,6 +225,18 @@ class MainWindow(QMainWindow):
         self._ui_scale = self._zoom_base_scale + (self._zoom_step * self._zoom_level)
         self._output_panel_visible = True
         self._code_highlighter: CFamilySyntaxHighlighter | None = None
+        self._dosbox_preview_request_id = 0
+        self._dosbox_preview_cache: dict[str, str] = {}
+        self._dosbox_lookup_result: tuple[int, str, str] | None = None
+        self._dosbox_lookup_lock = threading.Lock()
+        self._dosbox_spinner_frames = ["|", "/", "-", "\\"]
+        self._dosbox_spinner_index = 0
+        self._dosbox_spinner_timer = QTimer(self)
+        self._dosbox_spinner_timer.setInterval(120)
+        self._dosbox_spinner_timer.timeout.connect(self._advance_dosbox_spinner)
+        self._dosbox_lookup_poll_timer = QTimer(self)
+        self._dosbox_lookup_poll_timer.setInterval(80)
+        self._dosbox_lookup_poll_timer.timeout.connect(self._poll_dosbox_lookup)
 
         self._dosbox_service = DosBoxService()
         self._turbo_service = TurboCService(self._dosbox_service)
@@ -242,6 +263,7 @@ class MainWindow(QMainWindow):
         self._build_actions()
         self._build_menus()
         self._build_ui()
+        self._initialize_update_manager()
         self._apply_theme()
         self._apply_settings_to_form()
         app = QApplication.instance()
@@ -252,6 +274,7 @@ class MainWindow(QMainWindow):
         self._refresh_source_display()
         self._refresh_view_actions()
         self._refresh_action_states()
+        self._update_manager.check_for_updates()
 
     def _initial_workspace_root(self) -> Path:
         project_root = Path(self._settings.project_root) if self._settings.project_root else Path.cwd()
@@ -341,7 +364,7 @@ class MainWindow(QMainWindow):
         self.act_support = self._action("Support", self._open_support_page)
         self.act_feature_request = self._action("Feature request", enabled=False)
         self.act_report_issue = self._action("Report", enabled=False)
-        self.act_check_updates = self._action("Check for updates", enabled=False)
+        self.act_check_updates = self._action("Check for updates", self._on_check_updates_clicked)
         self.act_about = self._action("About", self._show_about)
 
     def _action(
@@ -355,10 +378,21 @@ class MainWindow(QMainWindow):
         action = QAction(text, self)
         action.setEnabled(enabled)
         if callback is not None:
-            action.triggered.connect(lambda _checked=False, fn=callback: fn())
+            action.triggered.connect(lambda _checked=False, fn=callback, action_name=text: self._run_guarded(action_name, fn))
         if shortcut is not None:
             action.setShortcut(shortcut if isinstance(shortcut, QKeySequence) else QKeySequence(shortcut))
         return action
+
+    def _run_guarded(self, action_name: str, callback: Callable[[], None]) -> None:
+        try:
+            callback()
+        except Exception as exception:
+            ERROR_HANDLER.report_nonfatal(f"UI action failed: {action_name}", exception)
+            self._show_error(
+                "Unexpected error",
+                f"An unexpected error occurred while running '{action_name}'.\n"
+                "The error has been logged to the app logs folder.",
+            )
 
     def _build_menus(self) -> None:
         self.file_menu = QMenu(self)
@@ -437,6 +471,7 @@ class MainWindow(QMainWindow):
         sidebar_layout.addWidget(self._build_explorer_card(), 1)
         self.settings_panel = self._build_settings_card()
         self.settings_dialog = self._build_settings_dialog()
+        self.update_details_dialog = self._build_update_details_dialog()
 
         self.main_panel_widget = QWidget(objectName="MainPanel")
         main_layout = QVBoxLayout(self.main_panel_widget)
@@ -471,7 +506,6 @@ class MainWindow(QMainWindow):
             self.showMaximized()
         QTimer.singleShot(0, self._refresh_view_actions)
         QTimer.singleShot(0, self._apply_output_panel_visibility)
-        self._prompt_for_missing_startup_paths()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -522,7 +556,7 @@ class MainWindow(QMainWindow):
             self.top_bar_logo.setPixmap(pixmap)
         top_layout.addWidget(self.top_bar_logo)
 
-        self.top_bar_title = QLabel("Turbo C Editor By Nathan Lobo", objectName="TopBarTitle")
+        self.top_bar_title = QLabel("Turbo C Editor - Testing", objectName="TopBarTitle")
         top_layout.addWidget(self.top_bar_title)
         return top_bar
 
@@ -597,27 +631,74 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(6)
 
-        layout.addWidget(QLabel("Environment", objectName="SectionLabel"))
-        note = QLabel("Turbo C root and project directory are required. DOSBox is auto-detected from the Turbo C root.")
+        header_note_layout = QVBoxLayout()
+        header_note_layout.setContentsMargins(0, 0, 0, 0)
+        header_note_layout.setSpacing(2)
+        header_note_layout.addWidget(QLabel("Environment", objectName="SectionLabel"))
+        note = QLabel("Turbo C Folder path is required.")
         note.setWordWrap(True)
         note.setObjectName("MutedLabel")
-        layout.addWidget(note)
+        header_note_layout.addWidget(note)
+        layout.addLayout(header_note_layout)
         form = QFormLayout()
         form.setSpacing(8)
         form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
         self.turbo_input = QLineEdit()
+        self.turbo_input.setPlaceholderText("Enter Turbo C folder path")
         self.project_input = QLineEdit()
+        self.turbo_browse_btn = QPushButton("Select Turbo C Folder")
+        self.turbo_browse_btn.clicked.connect(self._on_browse_turbo_root)
+        self.project_browse_btn = QPushButton("Browse...")
+        self.project_browse_btn.clicked.connect(self._on_browse_project_root)
         self.dosbox_path_label = QLabel(objectName="MutedLabel")
         self.dosbox_path_label.setWordWrap(True)
-        self.dosbox_path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.dosbox_path_label.setOpenExternalLinks(True)
+        self.dosbox_path_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.LinksAccessibleByMouse
+        )
+        self.dosbox_spinner_label = QLabel("", objectName="MutedLabel")
+        self.dosbox_spinner_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.dosbox_spinner_label.setFixedWidth(14)
+        self.dosbox_spinner_label.setVisible(False)
         self.turbo_input.textChanged.connect(self._update_dosbox_path_preview)
-        form.addRow("Turbo C root", self.turbo_input)
-        form.addRow("Project root", self.project_input)
-        form.addRow("DOSBox executable", self.dosbox_path_label)
+        
+        # Turbo C Folder row: Select button + "or" + text input
+        turbo_row = QWidget()
+        turbo_row_layout = QHBoxLayout(turbo_row)
+        turbo_row_layout.setContentsMargins(0, 0, 0, 0)
+        turbo_row_layout.setSpacing(6)
+        turbo_row_layout.addWidget(self.turbo_browse_btn)
+        turbo_row_layout.addWidget(QLabel("or", objectName="MutedLabel"))
+        turbo_row_layout.addWidget(self.turbo_input, 1)
+
+        project_row = QWidget()
+        project_row_layout = QHBoxLayout(project_row)
+        project_row_layout.setContentsMargins(0, 0, 0, 0)
+        project_row_layout.setSpacing(6)
+        project_row_layout.addWidget(self.project_input, 1)
+        project_row_layout.addWidget(self.project_browse_btn)
+
+        form.addRow(turbo_row)
+        self.project_root_row_label = QLabel("Project root")
+        self.project_root_row_label.setVisible(True)
+        self.project_root_row_label.setObjectName("")
+        form.addRow(self.project_root_row_label, project_row)
+        self.project_root_row_widget = project_row
+        dosbox_row = QWidget()
+        dosbox_row_layout = QHBoxLayout(dosbox_row)
+        dosbox_row_layout.setContentsMargins(0, 0, 0, 0)
+        dosbox_row_layout.setSpacing(6)
+        dosbox_row_layout.addWidget(self.dosbox_spinner_label)
+        dosbox_row_layout.addWidget(self.dosbox_path_label, 1)
+        form.addRow("DOSBox executable", dosbox_row)
         layout.addLayout(form)
 
         self.fullscreen_output_checkbox = QCheckBox("Show output panel in fullscreen")
+        self.fullscreen_output_checkbox.setVisible(True)
         layout.addWidget(self.fullscreen_output_checkbox)
+
+        self.auto_update_checkbox = QCheckBox("Auto update")
+        layout.addWidget(self.auto_update_checkbox)
 
         self.save_settings_btn = QPushButton("Save Settings")
         self.save_settings_btn.clicked.connect(self._on_save_settings)
@@ -628,7 +709,8 @@ class MainWindow(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle("Settings")
         dialog.setWindowIcon(self.windowIcon())
-        dialog.setWindowFlag(Qt.WindowType.Tool, True)
+        dialog.setWindowFlag(Qt.WindowType.Window, True)
+        dialog.setWindowFlag(Qt.WindowType.Tool, False)
         dialog.setModal(False)
         dialog.setMinimumWidth(self._scaled(520))
 
@@ -639,6 +721,44 @@ class MainWindow(QMainWindow):
 
         dialog.finished.connect(self._on_settings_dialog_closed)
         return dialog
+
+    def _configure_settings_dialog_for_startup(self) -> None:
+        self.settings_dialog.hide()
+        self.settings_dialog.setParent(None)
+        self.settings_dialog.setWindowFlag(Qt.WindowType.Tool, False)
+        self.settings_dialog.setWindowFlag(Qt.WindowType.Window, True)
+        self.settings_dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+        self.settings_dialog.setModal(True)
+        self.settings_dialog.setWindowIcon(self.windowIcon())
+        self.settings_dialog.setStyleSheet(self.styleSheet())
+        # Hide Project root and fullscreen checkbox in startup mode
+        if hasattr(self, "save_settings_btn"):
+            self.save_settings_btn.setText("Launch App")
+        if hasattr(self, "project_root_row_label"):
+            self.project_root_row_label.setVisible(False)
+        if hasattr(self, "project_root_row_widget"):
+            self.project_root_row_widget.setVisible(False)
+        if hasattr(self, "fullscreen_output_checkbox"):
+            self.fullscreen_output_checkbox.setVisible(False)
+
+    def _restore_settings_dialog_defaults(self) -> None:
+        self.settings_dialog.hide()
+        self.settings_dialog.setParent(self)
+        self.settings_dialog.setWindowFlag(Qt.WindowType.Tool, False)
+        self.settings_dialog.setWindowFlag(Qt.WindowType.Window, True)
+        self.settings_dialog.setWindowModality(Qt.WindowModality.NonModal)
+        self.settings_dialog.setModal(False)
+        self.settings_dialog.setWindowIcon(self.windowIcon())
+        self.settings_dialog.setStyleSheet("")
+        # Restore visibility of Project root and fullscreen checkbox
+        if hasattr(self, "save_settings_btn"):
+            self.save_settings_btn.setText("Save Settings")
+        if hasattr(self, "project_root_row_label"):
+            self.project_root_row_label.setVisible(True)
+        if hasattr(self, "project_root_row_widget"):
+            self.project_root_row_widget.setVisible(True)
+        if hasattr(self, "fullscreen_output_checkbox"):
+            self.fullscreen_output_checkbox.setVisible(True)
 
     def _is_valid_directory(self, path_text: str) -> bool:
         if not str(path_text).strip():
@@ -652,15 +772,145 @@ class MainWindow(QMainWindow):
             return
 
         turbo_root = self.turbo_input.text().strip() if hasattr(self, "turbo_input") else self._settings.turboc_root
-        resolved = resolve_dosbox_executable_path("", turbo_root)
-        if resolved is not None:
-            self.dosbox_path_label.setText(str(resolved))
+        normalized_root = turbo_root.replace("/", "\\")
+
+        if not normalized_root:
+            self._stop_dosbox_lookup_spinner()
+            if self._dosbox_lookup_poll_timer.isActive():
+                self._dosbox_lookup_poll_timer.stop()
+            self.dosbox_path_label.setText("Select the Turbo C Folder, to auto-detect DOSBox.exe.")
+            self.dosbox_path_label.setStyleSheet("")
+            return
+
+        cached_path = self._dosbox_preview_cache.get(normalized_root)
+        if cached_path is not None:
+            self._stop_dosbox_lookup_spinner()
+            if self._dosbox_lookup_poll_timer.isActive():
+                self._dosbox_lookup_poll_timer.stop()
+            self._apply_dosbox_lookup_result(normalized_root, cached_path)
+            return
+
+        self._dosbox_preview_request_id += 1
+        request_id = self._dosbox_preview_request_id
+        self._start_dosbox_lookup_spinner()
+        self.dosbox_path_label.setText("Detecting DOSBox.exe...")
+        self.dosbox_path_label.setStyleSheet("")
+        self._start_dosbox_lookup(request_id, normalized_root)
+
+    def _start_dosbox_lookup(self, request_id: int, turbo_root: str) -> None:
+        def _worker() -> None:
+            resolved = resolve_dosbox_executable_path("", turbo_root)
+            resolved_text = str(resolved) if resolved is not None else ""
+            with self._dosbox_lookup_lock:
+                self._dosbox_lookup_result = (request_id, turbo_root, resolved_text)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        if not self._dosbox_lookup_poll_timer.isActive():
+            self._dosbox_lookup_poll_timer.start()
+
+    def _poll_dosbox_lookup(self) -> None:
+        with self._dosbox_lookup_lock:
+            result = self._dosbox_lookup_result
+            self._dosbox_lookup_result = None
+
+        if result is None:
+            return
+
+        request_id, turbo_root, resolved_text = result
+        if request_id != self._dosbox_preview_request_id:
+            return
+
+        self._dosbox_preview_cache[turbo_root] = resolved_text
+        self._apply_dosbox_lookup_result(turbo_root, resolved_text)
+        self._stop_dosbox_lookup_spinner()
+        self._dosbox_lookup_poll_timer.stop()
+
+    def _apply_dosbox_lookup_result(self, turbo_root: str, resolved_text: str) -> None:
+        if resolved_text:
+            display_path = resolved_text.replace("\\", "/")
+            self.dosbox_path_label.setText(display_path)
+            self.dosbox_path_label.setStyleSheet("")
             return
 
         if turbo_root:
-            self.dosbox_path_label.setText("DOSBox.exe not found under the Turbo C root.")
+            self.dosbox_path_label.setText(
+                '<span style="color: #ff4d4d;">'
+                'DOSBox.exe not found under the Turbo C Folder. '
+                'Make sure you have selected the correct Turbo C folder; if it still occurs contact @ '
+                '</span>'
+                '<a href="https://codinx.app/support" style="color: #4fc1ff; text-decoration: underline;">'
+                'codinx.app/support'
+                '</a>'
+                '<span style="color: #ff4d4d;">.</span>'
+            )
+            self.dosbox_path_label.setStyleSheet("")
         else:
-            self.dosbox_path_label.setText("Set the Turbo C root to auto-detect DOSBox.exe.")
+            self.dosbox_path_label.setText("Select the Turbo C Folder, to auto-detect DOSBox.exe.")
+            self.dosbox_path_label.setStyleSheet("")
+
+    def _start_dosbox_lookup_spinner(self) -> None:
+        if not hasattr(self, "dosbox_spinner_label"):
+            return
+        self._dosbox_spinner_index = 0
+        self.dosbox_spinner_label.setText(self._dosbox_spinner_frames[self._dosbox_spinner_index])
+        self.dosbox_spinner_label.setVisible(True)
+        if not self._dosbox_spinner_timer.isActive():
+            self._dosbox_spinner_timer.start()
+
+    def _advance_dosbox_spinner(self) -> None:
+        if not hasattr(self, "dosbox_spinner_label") or not self.dosbox_spinner_label.isVisible():
+            return
+        self._dosbox_spinner_index = (self._dosbox_spinner_index + 1) % len(self._dosbox_spinner_frames)
+        self.dosbox_spinner_label.setText(self._dosbox_spinner_frames[self._dosbox_spinner_index])
+
+    def _stop_dosbox_lookup_spinner(self) -> None:
+        if self._dosbox_spinner_timer.isActive():
+            self._dosbox_spinner_timer.stop()
+        if hasattr(self, "dosbox_spinner_label"):
+            self.dosbox_spinner_label.setVisible(False)
+            self.dosbox_spinner_label.setText("")
+
+    def _pick_directory(self, title: str, initial_path: str) -> str:
+        candidate = initial_path.strip().replace("/", "\\")
+        if candidate and Path(candidate).expanduser().is_dir():
+            start_dir = candidate
+        else:
+            start_dir = "C:/"
+        selected = QFileDialog.getExistingDirectory(self, title, start_dir)
+        return selected.strip()
+
+    def _default_project_root_for_turbo_root(self, turbo_root: str) -> str:
+        turbo_root_text = turbo_root.strip()
+        if not turbo_root_text:
+            return ""
+        return str(Path(turbo_root_text).expanduser() / "Projects")
+
+    def _is_generic_projects_path(self, project_root: str) -> bool:
+        value = project_root.strip()
+        if not value:
+            return True
+        normalized = os.path.normcase(os.path.normpath(value))
+        generic_candidates = {
+            os.path.normcase(os.path.normpath("Projects")),
+            os.path.normcase(os.path.normpath("C:/Projects")),
+            os.path.normcase(os.path.normpath("C:\\Projects")),
+        }
+        return normalized in generic_candidates
+
+    def _on_browse_turbo_root(self) -> None:
+        selected = self._pick_directory("Select Turbo C Folder", self.turbo_input.text())
+        if selected:
+            # Display with forward slashes
+            self.turbo_input.setText(selected.replace("\\", "/"))
+            if self._is_generic_projects_path(self.project_input.text()):
+                self.project_input.setText(self._default_project_root_for_turbo_root(selected).replace("\\", "/"))
+            self._update_dosbox_path_preview()
+
+    def _on_browse_project_root(self) -> None:
+        selected = self._pick_directory("Select Project Root", self.project_input.text())
+        if selected:
+            # Display with forward slashes
+            self.project_input.setText(selected.replace("\\", "/"))
 
     def _refresh_dosbox_path_from_settings(self) -> None:
         resolved = resolve_dosbox_executable_path(self._settings.dosbox_exe, self._settings.turboc_root)
@@ -677,14 +927,34 @@ class MainWindow(QMainWindow):
             return
 
         self._startup_prompt_shown = True
+        self.settings_dialog.setUpdatesEnabled(False)
+        if hasattr(self, "save_settings_btn"):
+            self.save_settings_btn.setText("Launch App")
         self._apply_settings_to_form()
-        self._position_settings_dialog()
-        self._update_status("Select Turbo C root and project directory")
+        self._update_status("Select Turbo C Folder and project directory")
         if needs_turbo_root:
             self.turbo_input.setFocus()
         else:
             self.project_input.setFocus()
-        self.settings_dialog.exec()
+        
+        # Configure for startup modal behavior
+        self._configure_settings_dialog_for_startup()
+        self.settings_dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+        self.settings_dialog.setModal(True)
+        
+        try:
+            self._position_settings_dialog()
+            self.settings_dialog.adjustSize()
+            self.settings_dialog.show()
+            self.settings_dialog.raise_()
+            self.settings_dialog.activateWindow()
+            QTimer.singleShot(0, lambda: self.settings_dialog.setUpdatesEnabled(True))
+            self.settings_dialog.exec()
+        finally:
+            self.settings_dialog.setWindowModality(Qt.WindowModality.NonModal)
+            self.settings_dialog.setModal(False)
+            self.settings_dialog.setUpdatesEnabled(True)
+            self._restore_settings_dialog_defaults()
 
     def _build_editor_card(self) -> QFrame:
         card = QFrame(objectName="Card")
@@ -779,7 +1049,7 @@ class MainWindow(QMainWindow):
 
         self.notification_button = QPushButton()
         self._configure_footer_icon_button(self.notification_button, self._notification_icon_path, "Notifications", "🔔")
-        self.notification_button.clicked.connect(self._toggle_notification_popup)
+        self.notification_button.clicked.connect(self._on_notification_clicked)
         self.zoom_button = QPushButton()
         self._configure_footer_icon_button(self.zoom_button, self._zoom_icon_path, "Zoom", "🔍")
         self.zoom_button.clicked.connect(self._toggle_zoom_popup)
@@ -837,7 +1107,81 @@ class MainWindow(QMainWindow):
 
         notification_layout.addWidget(self.notification_popup_label)
         notification_layout.addWidget(self.notification_popup_close, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        self.update_toast = QFrame(self, Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
+        self.update_toast.setObjectName("NotificationPopup")
+        self.update_toast.setFrameShape(QFrame.Shape.NoFrame)
+        toast_layout = QVBoxLayout(self.update_toast)
+        toast_layout.setContentsMargins(10, 8, 10, 8)
+        toast_layout.setSpacing(6)
+
+        self.update_toast_label = QLabel("Update downloaded")
+        self.update_toast_label.setObjectName("NotificationPopupLabel")
+        self.update_toast_label.setWordWrap(True)
+        self.update_toast_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        toast_layout.addWidget(self.update_toast_label)
+
+        toast_actions = QHBoxLayout()
+        toast_actions.setSpacing(6)
+        self.update_toast_restart_btn = QPushButton("Restart now")
+        self.update_toast_restart_btn.setObjectName("NotificationPopupButton")
+        self.update_toast_restart_btn.clicked.connect(self._on_update_toast_restart_clicked)
+        self.update_toast_later_btn = QPushButton("Later")
+        self.update_toast_later_btn.setObjectName("NotificationPopupButton")
+        self.update_toast_later_btn.clicked.connect(self._hide_update_toast)
+        toast_actions.addWidget(self.update_toast_restart_btn)
+        toast_actions.addWidget(self.update_toast_later_btn)
+        toast_layout.addLayout(toast_actions)
+
+        self._update_toast_timer = QTimer(self)
+        self._update_toast_timer.setSingleShot(True)
+        self._update_toast_timer.timeout.connect(self._hide_update_toast)
+        self._refresh_update_ready_indicator()
         return footer
+
+    def _build_update_details_dialog(self) -> QDialog:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Update Details")
+        dialog.setModal(True)
+        dialog.setMinimumSize(self._scaled(640), self._scaled(460))
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        self.update_header_label = QLabel("No update detected")
+        self.update_header_label.setObjectName("SectionLabel")
+        self.update_current_version_label = QLabel(f"Current version: v{self._about_version}")
+        self.update_current_version_label.setObjectName("MutedLabel")
+        layout.addWidget(self.update_header_label)
+        layout.addWidget(self.update_current_version_label)
+
+        self.update_notes_view = QTextBrowser()
+        self.update_notes_view.setReadOnly(True)
+        self.update_notes_view.setOpenExternalLinks(True)
+        self.update_notes_view.setPlaceholderText("Release notes are not available for this release.")
+        layout.addWidget(self.update_notes_view, 1)
+
+        self.update_dialog_status_label = QLabel("")
+        self.update_dialog_status_label.setObjectName("MutedLabel")
+        layout.addWidget(self.update_dialog_status_label)
+
+        actions = QHBoxLayout()
+        actions.addStretch(1)
+        self.update_download_btn = QPushButton("Download now")
+        self.update_download_btn.setObjectName("PrimaryButton")
+        self.update_download_btn.clicked.connect(self._on_update_dialog_download_clicked)
+        self.update_restart_btn = QPushButton("Restart and Install Now")
+        self.update_restart_btn.setObjectName("PrimaryButton")
+        self.update_restart_btn.clicked.connect(self._on_update_dialog_restart_clicked)
+        self.update_later_btn = QPushButton("Later")
+        self.update_later_btn.clicked.connect(self._on_update_dialog_later_clicked)
+        actions.addWidget(self.update_download_btn)
+        actions.addWidget(self.update_restart_btn)
+        actions.addWidget(self.update_later_btn)
+        layout.addLayout(actions)
+
+        return dialog
 
     def _apply_theme(self) -> None:
         self.setStyleSheet(
@@ -896,6 +1240,9 @@ class MainWindow(QMainWindow):
                 font-family: Consolas, Courier New, monospace;
                 font-size: 12px;
                 background: #181818;
+                color: #e6edf3;
+                selection-background-color: #264f78;
+                selection-color: #ffffff;
             }
             QPushButton, QToolButton {
                 background: #2d2d30;
@@ -1075,6 +1422,7 @@ class MainWindow(QMainWindow):
             self._code_highlighter.set_theme(self._theme_mode)
         if hasattr(self, "_workspace_icon_provider"):
             self._workspace_icon_provider.set_theme_mode(self._theme_mode)
+        self._refresh_footer_icons()
 
         self.setStyleSheet(
             self.styleSheet()
@@ -1154,10 +1502,17 @@ class MainWindow(QMainWindow):
             self.setStyleSheet(stylesheet)
 
     def _apply_settings_to_form(self) -> None:
-        self.turbo_input.setText(self._settings.turboc_root)
-        self.project_input.setText(self._settings.project_root)
-        self._refresh_dosbox_path_from_settings()
+        # Display paths with forward slashes for consistency
+        self.turbo_input.blockSignals(True)
+        self.project_input.blockSignals(True)
+        try:
+            self.turbo_input.setText(self._settings.turboc_root.replace("\\", "/"))
+            self.project_input.setText(self._settings.project_root.replace("\\", "/"))
+        finally:
+            self.turbo_input.blockSignals(False)
+            self.project_input.blockSignals(False)
         self.fullscreen_output_checkbox.setChecked(self._settings.show_output_in_fullscreen)
+        self.auto_update_checkbox.setChecked(self._settings.auto_update)
         self.theme_switch.blockSignals(True)
         self.theme_switch.setChecked(self._theme_mode == "dark")
         self.theme_switch.blockSignals(False)
@@ -1205,39 +1560,40 @@ class MainWindow(QMainWindow):
             self.settings_dialog.close()
             return
 
+        if hasattr(self, "save_settings_btn"):
+            self.save_settings_btn.setText("Save Settings")
+        self.settings_dialog.setUpdatesEnabled(False)
         self._apply_settings_to_form()
         self._position_settings_dialog()
         self.settings_dialog.show()
         self.settings_dialog.raise_()
         self.settings_dialog.activateWindow()
+        QTimer.singleShot(0, lambda: self.settings_dialog.setUpdatesEnabled(True))
         self._update_status("Settings open")
 
     def _position_settings_dialog(self) -> None:
+        self.settings_dialog.ensurePolished()
+        layout = self.settings_dialog.layout()
+        if layout is not None:
+            layout.activate()
         self.settings_dialog.adjustSize()
-        anchor = self.settings_toggle_btn.mapToGlobal(QPoint(0, self.settings_toggle_btn.height()))
-        screen = QApplication.screenAt(anchor) or QApplication.primaryScreen()
+        screen = QApplication.primaryScreen()
         if screen is None:
-            self.settings_dialog.move(anchor)
             return
 
-        available = screen.availableGeometry()
-        x = anchor.x()
-        y = anchor.y() + self._scaled(8)
-
-        if x + self.settings_dialog.width() > available.right():
-            x = max(available.left(), available.right() - self.settings_dialog.width())
-        if y + self.settings_dialog.height() > available.bottom():
-            y = max(available.top(), anchor.y() - self.settings_dialog.height() - self._scaled(8))
-
-        x = max(available.left(), x)
-        y = max(available.top(), y)
+        screen_geom = screen.availableGeometry()
+        dialog_width = self.settings_dialog.width()
+        dialog_height = self.settings_dialog.height()
+        
+        # Center on screen
+        x = screen_geom.x() + (screen_geom.width() - dialog_width) // 2
+        y = screen_geom.y() + (screen_geom.height() - dialog_height) // 2
+        
         self.settings_dialog.move(x, y)
 
     def _on_settings_dialog_closed(self, _result: int) -> None:
-        if self._is_valid_directory(self._settings.turboc_root) and self._is_valid_directory(self._settings.project_root):
-            self._update_status("Ready")
-        else:
-            self._update_status("Settings incomplete")
+        # Closing the dialog should not persist changes automatically.
+        self._update_status("Settings closed")
 
     def _normalize_theme_mode(self, theme_mode: object) -> str:
         mode = str(theme_mode).lower()
@@ -1253,8 +1609,10 @@ class MainWindow(QMainWindow):
     def _on_theme_switch_toggled(self, checked: bool) -> None:
         self._theme_mode = "dark" if checked else "light"
         self._settings.theme_mode = self._theme_mode
+        self._about_icon_cache.clear()
         self._update_theme_switch_label()
         self._apply_theme()
+        self._refresh_log_output_colors()
         self._storage.save(self._settings)
 
     def _scaled(self, value: int) -> int:
@@ -1294,6 +1652,7 @@ class MainWindow(QMainWindow):
             "#c8c8c8": "#4b5563",
             "#c5c5c5": "#374151",
             "#d4d4d4": "#1f2328",
+            "#e6edf3": "#1f2328",
             "#8f959e": "#667085",
             "#1f1f1f": "#ffffff",
             "#3a3a3a": "#c9d1d9",
@@ -1355,10 +1714,26 @@ class MainWindow(QMainWindow):
         button.setAccessibleName(tooltip)
         if icon_path.exists():
             button.setText("")
-            button.setIcon(QIcon(str(icon_path)))
+            button.setIcon(self._themed_footer_icon(icon_path))
         else:
             button.setText(fallback_text)
         button.setIconSize(QSize(self._scaled(18), self._scaled(18)))
+
+    def _themed_footer_icon(self, icon_path: Path) -> QIcon:
+        if not icon_path.exists():
+            return QIcon()
+        if self._theme_mode != "light":
+            return QIcon(str(icon_path))
+
+        try:
+            svg_text = icon_path.read_text(encoding="utf-8")
+            svg_text = svg_text.replace("#d4d4d4", "#1f2328")
+            pixmap = QPixmap()
+            if pixmap.loadFromData(svg_text.encode("utf-8"), "SVG"):
+                return QIcon(pixmap)
+        except OSError:
+            pass
+        return QIcon(str(icon_path))
 
     def _update_footer_icon_sizes(self) -> None:
         icon_size = QSize(self._scaled(18), self._scaled(18))
@@ -1369,12 +1744,121 @@ class MainWindow(QMainWindow):
         if hasattr(self, "zoom_button"):
             self.zoom_button.setIconSize(icon_size)
 
+    def _refresh_footer_icons(self) -> None:
+        if hasattr(self, "settings_toggle_btn") and self._settings_icon_path.exists():
+            self.settings_toggle_btn.setIcon(self._themed_footer_icon(self._settings_icon_path))
+        if hasattr(self, "zoom_button") and self._zoom_icon_path.exists():
+            self.zoom_button.setIcon(self._themed_footer_icon(self._zoom_icon_path))
+        if hasattr(self, "notification_button") and self._notification_icon_path.exists() and not self._update_ready:
+            self.notification_button.setIcon(self._themed_footer_icon(self._notification_icon_path))
+
     def _toggle_zoom_popup(self) -> None:
         if self.zoom_popup.isVisible():
             self.zoom_popup.hide()
             return
         self._hide_notification_popup()
         self._show_zoom_popup()
+
+    def _on_notification_clicked(self) -> None:
+        if self._pending_update_version is not None:
+            self._open_update_details_dialog()
+            return
+        self._toggle_notification_popup()
+
+    def _refresh_update_ready_indicator(self) -> None:
+        if not hasattr(self, "notification_button"):
+            return
+
+        ready = self._update_ready
+        has_update = self._pending_update_version is not None
+        downloading = self._update_manager.is_downloading if hasattr(self, "_update_manager") else False
+        if ready:
+            self.notification_button.setText("●")
+            self.notification_button.setIcon(QIcon())
+            self.notification_button.setToolTip("Update ready to install")
+            self.notification_button.setStyleSheet("QPushButton#FooterIconButton { color: #2ea043; font-weight: 700; }")
+            return
+
+        self.notification_button.setStyleSheet("")
+        if self._notification_icon_path.exists():
+            self.notification_button.setText("")
+            self.notification_button.setIcon(self._themed_footer_icon(self._notification_icon_path))
+        else:
+            self.notification_button.setIcon(QIcon())
+            self.notification_button.setText("🔔")
+
+        if downloading:
+            self.notification_button.setToolTip("Downloading update in background")
+        elif has_update:
+            self.notification_button.setToolTip("Update available")
+        else:
+            self.notification_button.setToolTip("Notifications")
+
+    def _refresh_update_dialog_content(self) -> None:
+        target_version = self._pending_update_version or (self._update_manager.latest_version if hasattr(self, "_update_manager") else None)
+        if target_version:
+            self.update_header_label.setText(f"Update available: v{target_version}")
+        else:
+            self.update_header_label.setText("No update detected")
+        self.update_current_version_label.setText(f"Current version: v{self._about_version}")
+
+        release_notes = self._update_manager.latest_release_notes if hasattr(self, "_update_manager") else ""
+        notes_text = release_notes.strip()
+        if notes_text:
+            try:
+                self.update_notes_view.setMarkdown(notes_text)
+            except Exception:
+                self.update_notes_view.setPlainText(notes_text)
+        else:
+            self.update_notes_view.setPlainText("No release notes were provided for this release.")
+
+        is_downloading = self._update_manager.is_downloading if hasattr(self, "_update_manager") else False
+        self.update_restart_btn.setVisible(self._update_ready)
+        self.update_download_btn.setVisible((not self._settings.auto_update) and (not self._update_ready))
+        self.update_download_btn.setEnabled((not is_downloading) and self._pending_update_version is not None)
+
+        if self._update_ready:
+            self.update_dialog_status_label.setText("Status: Update downloaded and ready to install.")
+        elif is_downloading:
+            self.update_dialog_status_label.setText("Status: Downloading update...")
+        elif self._pending_update_version is not None:
+            self.update_dialog_status_label.setText("Status: Update available.")
+        else:
+            self.update_dialog_status_label.setText("Status: No update pending.")
+
+    def _open_update_details_dialog(self) -> None:
+        self._refresh_update_dialog_content()
+        self.update_details_dialog.exec()
+
+    def _on_update_dialog_download_clicked(self) -> None:
+        if self._pending_update_version is None:
+            return
+        self._update_manager.download_latest_update()
+        self._refresh_update_dialog_content()
+
+    def _on_update_dialog_restart_clicked(self) -> None:
+        self._apply_downloaded_update_and_restart()
+
+    def _on_update_dialog_later_clicked(self) -> None:
+        self._suppress_update_dialog_this_session = True
+        self.update_details_dialog.close()
+
+    def _confirm_save_before_update_restart(self) -> bool:
+        if not self._editor_dirty:
+            return True
+
+        reply = QMessageBox.question(
+            self,
+            "Unsaved changes",
+            "You have unsaved changes. Save before restarting to install the update?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if reply == QMessageBox.StandardButton.Cancel:
+            return False
+        if reply == QMessageBox.StandardButton.Discard:
+            return True
+        return self._flush_pending_auto_save()
 
     def _show_zoom_popup(self) -> None:
         self._update_zoom_popup()
@@ -1405,6 +1889,28 @@ class MainWindow(QMainWindow):
         self.notification_popup.show()
         self.notification_popup.raise_()
         self.notification_popup.activateWindow()
+
+    def _show_update_toast(self, message: str) -> None:
+        self.update_toast_label.setText(message)
+        self.update_toast.adjustSize()
+        toast_size = self.update_toast.sizeHint()
+        frame = self.frameGeometry()
+        x = frame.right() - toast_size.width() - self._scaled(12)
+        y = frame.bottom() - toast_size.height() - self._scaled(12)
+        self.update_toast.move(max(8, x), max(8, y))
+        self.update_toast.show()
+        self.update_toast.raise_()
+        self._update_toast_timer.start(12000)
+
+    def _hide_update_toast(self) -> None:
+        if hasattr(self, "_update_toast_timer"):
+            self._update_toast_timer.stop()
+        if hasattr(self, "update_toast"):
+            self.update_toast.hide()
+
+    def _on_update_toast_restart_clicked(self) -> None:
+        self._hide_update_toast()
+        self._apply_downloaded_update_and_restart()
 
     def _hide_notification_popup(self) -> None:
         self.notification_popup.hide()
@@ -1943,14 +2449,18 @@ class MainWindow(QMainWindow):
         self._refresh_source_display()
 
     def _collect_settings(self) -> AppSettings:
-        turbo_root = self.turbo_input.text().strip()
-        project_root = self.project_input.text().strip()
+        # Convert forward slashes to backslashes for storage/system compatibility
+        turbo_root = self.turbo_input.text().strip().replace("/", "\\")
+        project_root = self.project_input.text().strip().replace("/", "\\")
+        if turbo_root and self._is_generic_projects_path(project_root):
+            project_root = self._default_project_root_for_turbo_root(turbo_root)
         resolved_dosbox = resolve_dosbox_executable_path("", turbo_root)
         return AppSettings(
             dosbox_exe=str(resolved_dosbox) if resolved_dosbox is not None else "",
             turboc_root=turbo_root,
             project_root=project_root,
             show_output_in_fullscreen=self.fullscreen_output_checkbox.isChecked(),
+            auto_update=self.auto_update_checkbox.isChecked(),
             zoom_level=self._zoom_level,
             theme_mode=self._theme_mode,
         )
@@ -1963,6 +2473,7 @@ class MainWindow(QMainWindow):
             return
         self._storage.save(settings)
         self._settings = settings
+        self._update_manager.set_auto_update_enabled(settings.auto_update)
         self._set_workspace_root(Path(settings.project_root))
         self._refresh_dosbox_path_from_settings()
         self._apply_output_panel_visibility()
@@ -1977,6 +2488,7 @@ class MainWindow(QMainWindow):
             self._show_error("Invalid settings", "\n".join(errors))
             return False
         self._settings = settings
+        self._update_manager.set_auto_update_enabled(settings.auto_update)
         self._refresh_dosbox_path_from_settings()
         self._apply_output_panel_visibility()
         self._refresh_view_actions()
@@ -2157,7 +2669,7 @@ class MainWindow(QMainWindow):
         text_column = QVBoxLayout()
         text_column.setSpacing(4)
 
-        title_label = QLabel("Turbo C Editor By Nathan Lobo")
+        title_label = QLabel("Turbo C Editor - Testing")
         title_label.setWordWrap(True)
         title_label.setStyleSheet("font-size: 18px; font-weight: 700;")
 
@@ -2175,6 +2687,9 @@ class MainWindow(QMainWindow):
         website_label.setTextFormat(Qt.TextFormat.RichText)
         website_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         website_label.setOpenExternalLinks(True)
+        website_label.setStyleSheet(
+            "QLabel, QLabel a { color: #4fc1ff; }"
+        )
 
         text_column.addWidget(title_label)
         text_column.addWidget(version_label)
@@ -2239,13 +2754,14 @@ class MainWindow(QMainWindow):
         )
 
     def _about_social_icon(self, kind: str) -> QIcon:
-        cached_icon = self._about_icon_cache.get(kind)
+        cache_key = f"{kind}:{self._theme_mode}"
+        cached_icon = self._about_icon_cache.get(cache_key)
         if cached_icon is not None:
             return cached_icon
 
         if kind == "support":
             icon = QIcon(str(self._recent_logo_path))
-            self._about_icon_cache[kind] = icon
+            self._about_icon_cache[cache_key] = icon
             return icon
 
         icon_paths = {
@@ -2255,8 +2771,20 @@ class MainWindow(QMainWindow):
         }
         icon_path = icon_paths.get(kind)
         if icon_path is not None and icon_path.exists():
-            icon = QIcon(str(icon_path))
-            self._about_icon_cache[kind] = icon
+            if self._theme_mode == "light":
+                try:
+                    svg_text = icon_path.read_text(encoding="utf-8")
+                    svg_text = svg_text.replace("#d4d4d4", "#1f2328")
+                    pixmap = QPixmap()
+                    if pixmap.loadFromData(svg_text.encode("utf-8"), "SVG"):
+                        icon = QIcon(pixmap)
+                    else:
+                        icon = QIcon(str(icon_path))
+                except OSError:
+                    icon = QIcon(str(icon_path))
+            else:
+                icon = QIcon(str(icon_path))
+            self._about_icon_cache[cache_key] = icon
             return icon
 
         return QIcon()
@@ -2268,7 +2796,28 @@ class MainWindow(QMainWindow):
             return QColor(theme_colors["error"])
         if line.startswith("[WARNING]") or "warning" in lower:
             return QColor(theme_colors["warning"])
-        return QColor(theme_colors["text"])
+        return self._default_log_text_color()
+
+    def _default_log_text_color(self) -> QColor:
+        return QColor("#e6edf3") if self._theme_mode == "dark" else QColor("#1f2328")
+
+    def _refresh_log_output_colors(self) -> None:
+        if not hasattr(self, "log_output"):
+            return
+        text = self.log_output.toPlainText()
+        if not text:
+            self.log_output.setTextColor(self._default_log_text_color())
+            return
+
+        lines = text.splitlines()
+        self.log_output.clear()
+        cursor = self.log_output.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.log_output.setTextCursor(cursor)
+        for line in lines:
+            self.log_output.setTextColor(self._log_color_for_line(line))
+            self.log_output.insertPlainText(line + "\n")
+        self.log_output.setTextColor(self._default_log_text_color())
 
     def _append_log(self, text: str, color: str | None = None) -> None:
         if not text:
@@ -2289,7 +2838,7 @@ class MainWindow(QMainWindow):
                 self.log_output.setTextColor(self._log_color_for_line(line))
                 self.log_output.insertPlainText(line + "\n")
 
-        self.log_output.setTextColor(QColor(self._theme_colors()["text"]))
+        self.log_output.setTextColor(self._default_log_text_color())
         self.log_output.ensureCursorVisible()
 
     def _update_status(self, status: str) -> None:
@@ -2297,6 +2846,75 @@ class MainWindow(QMainWindow):
 
     def _show_error(self, title: str, message: str) -> None:
         QMessageBox.critical(self, title, message)
+
+    def _initialize_update_manager(self) -> None:
+        self._update_manager = UpdateManager(
+            current_version=self._about_version,
+            auto_update_enabled=self._settings.auto_update,
+        )
+        self._update_manager.update_available.connect(self._on_update_available)
+        self._update_manager.no_update_available.connect(self._on_no_update_available)
+        self._update_manager.update_download_started.connect(self._on_update_download_started)
+        self._update_manager.update_downloaded.connect(self._on_update_downloaded)
+        self._update_manager.update_error.connect(self._on_update_error)
+
+    def _on_check_updates_clicked(self) -> None:
+        self._update_check_failed_this_session = False
+        self._update_status("Checking for updates...")
+        self._update_manager.check_for_updates(manual=True)
+
+    def _on_update_download_started(self, version: str) -> None:
+        self._update_status(f"Downloading update v{version}...")
+        self._append_log(f"[INFO] Downloading update v{version} in background.")
+        self._refresh_update_ready_indicator()
+        if self.update_details_dialog.isVisible():
+            self._refresh_update_dialog_content()
+
+    def _on_update_available(self, version: str) -> None:
+        self._pending_update_version = version
+        self._update_ready = False
+        self._update_status(f"Update {version} is available")
+        self._append_log(f"[INFO] Update {version} is available.")
+        self._refresh_update_ready_indicator()
+
+        if not self._settings.auto_update and not self._suppress_update_dialog_this_session:
+            self._open_update_details_dialog()
+
+    def _on_no_update_available(self) -> None:
+        self._pending_update_version = None
+        self._update_ready = False
+        self._update_status("Already on the latest version")
+        self._append_log("[INFO] No updates are available.")
+        self._refresh_update_ready_indicator()
+
+    def _on_update_downloaded(self, version: str) -> None:
+        self._pending_update_version = version
+        self._update_ready = True
+        self.notification_popup_label.setText("UPDATE DOWNLOADED")
+        self.notification_button.setToolTip(f"Update {version} downloaded")
+        self._update_status(f"Update {version} downloaded")
+        self._append_log(f"[INFO] Update {version} downloaded and ready to apply.")
+        self._refresh_update_ready_indicator()
+        self._refresh_update_dialog_content()
+        self._show_update_toast(f"Update {version} downloaded. Restart to apply?")
+
+    def _apply_downloaded_update_and_restart(self) -> None:
+        if not self._confirm_save_before_update_restart():
+            return
+        can_apply = self._update_manager.prepare_restart_and_apply()
+        if not can_apply:
+            return
+        self._append_log("[INFO] Restarting to apply update...")
+        self._dosbox_service.stop_session()
+        QApplication.quit()
+
+    def _on_update_error(self, message: str) -> None:
+        self._update_check_failed_this_session = True
+        self._append_log(f"[ERROR] {message}")
+        self._update_status("Ready")
+        self._refresh_update_ready_indicator()
+        if self.update_details_dialog.isVisible():
+            self._refresh_update_dialog_content()
 
     def shutdown(self) -> None:
         self._dosbox_service.stop_session()

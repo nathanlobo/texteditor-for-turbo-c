@@ -1,0 +1,8 @@
+- Check if The auto update system is working properly
+- Update the settings window that appears during first run that asks for turbo C path, update it to say that the my app doesn't download turbo c data and libraries currently, turbo c has to be installed seperately, Turbo C Editor is just like an extension
+- Make sure a single installer file is created that installes my app to the %APPDATA% folder same as VS Code does
+- Also the app should add an icon shortcut on the desktop
+- App should auto check for update at start of the app
+- If auto update boolean is: False then make sure the app creates a prompt pop up to ask user to update. ALso show a fixed notification in the notification section of the app about the update until user clicks to download the update, when user clicks download show progress bar about the same.
+- If update is downloaded but not actually running the updated version just send notification about it asking user to "Restart to update" (not a prompt pop up) and by default if update is downloaded it should update on start by default
+- Note: our app only downloads in background but doesn't restart the app on its own, it either updates the latest download during start up or by sending a notification.

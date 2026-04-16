@@ -3,13 +3,17 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .migration import migrate_settings_to_appdata
+from .paths import settings_file_path
 from .settings import AppSettings
 
 
 class SettingsStorage:
     def __init__(self, file_path: Path | None = None) -> None:
-        default_path = Path.home() / ".turbo_c_upgrade" / "settings.json"
+        default_path = settings_file_path()
         self.file_path = file_path or default_path
+        if file_path is None:
+            self.file_path = migrate_settings_to_appdata()
 
     def load(self) -> AppSettings:
         if not self.file_path.exists():
@@ -19,7 +23,16 @@ class SettingsStorage:
             data = json.loads(self.file_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return AppSettings()
-            return AppSettings.from_dict(data)
+            should_backfill_auto_update = (
+                "auto_update" not in data
+                or data.get("auto_update") is None
+                or (isinstance(data.get("auto_update"), str) and not data.get("auto_update").strip())
+            )
+            settings = AppSettings.from_dict(data)
+            if should_backfill_auto_update:
+                settings.auto_update = True
+                self.save(settings)
+            return settings
         except (json.JSONDecodeError, OSError):
             return AppSettings()
 
