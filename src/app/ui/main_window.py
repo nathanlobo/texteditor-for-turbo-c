@@ -250,6 +250,7 @@ class MainWindow(QMainWindow):
         self._about_whatsapp_icon_path = asset_path("about-whatsapp.svg")
         self._workspace_icon_provider = ExtensionIconProvider(self._theme_mode)
         self._startup_prompt_shown = False
+        self._settings_dialog_startup_mode = False
         self._about_icon_cache: dict[str, QIcon] = {}
         self._codinx_site_url = "https://codinx.app"
         self._codinx_support_url = "https://codinx.app/support"
@@ -512,6 +513,18 @@ class MainWindow(QMainWindow):
         self._update_editor_file_label()
 
     def eventFilter(self, obj, event):
+        if self._is_settings_dialog_blocking_main() and isinstance(obj, QWidget):
+            is_settings_widget = obj is self.settings_dialog or self.settings_dialog.isAncestorOf(obj)
+            is_main_widget = obj is self or self.isAncestorOf(obj)
+            if is_main_widget and not is_settings_widget:
+                if event.type() in {
+                    QEvent.Type.MouseButtonPress,
+                    QEvent.Type.MouseButtonDblClick,
+                    QEvent.Type.WindowActivate,
+                }:
+                    self._alert_settings_dialog()
+                    return True
+
         if event.type() == QEvent.Type.ShortcutOverride and isinstance(event, QKeyEvent):
             if event.modifiers() & Qt.ControlModifier:
                 key = event.key()
@@ -528,6 +541,19 @@ class MainWindow(QMainWindow):
                     self._reset_zoom()
                     return True
         return super().eventFilter(obj, event)
+
+    def _is_settings_dialog_blocking_main(self) -> bool:
+        return (
+            hasattr(self, "settings_dialog")
+            and self.settings_dialog.isVisible()
+            and self.settings_dialog.windowModality() == Qt.WindowModality.ApplicationModal
+        )
+
+    def _alert_settings_dialog(self) -> None:
+        QApplication.beep()
+        QApplication.alert(self.settings_dialog, 0)
+        self.settings_dialog.raise_()
+        self.settings_dialog.activateWindow()
 
     def _build_top_bar(self) -> QFrame:
         top_bar = QFrame(objectName="TopBar")
@@ -593,6 +619,16 @@ class MainWindow(QMainWindow):
         self.workspace_root_label.setWordWrap(True)
         layout.addWidget(self.workspace_root_label)
 
+        # Placeholder shown when no project folder is selected
+        self.workspace_placeholder_label = QLabel("No project selected. Click the 'Open Folder' button above or open a file to start.")
+        self.workspace_placeholder_label.setObjectName("MutedLabel")
+        self.workspace_placeholder_label.setWordWrap(True)
+        self.workspace_placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        placeholder_font = self.workspace_placeholder_label.font()
+        placeholder_font.setPointSize(max(10, placeholder_font.pointSize() + 2))
+        self.workspace_placeholder_label.setFont(placeholder_font)
+        layout.addWidget(self.workspace_placeholder_label)
+
         self.workspace_model = QFileSystemModel(self)
         self.workspace_model.setFilter(QDir.Filter.AllDirs | QDir.Filter.Files | QDir.Filter.NoDotAndDotDot)
         self.workspace_model.setIconProvider(self._workspace_icon_provider)
@@ -615,6 +651,14 @@ class MainWindow(QMainWindow):
         self.workspace_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.workspace_tree.customContextMenuRequested.connect(self._show_workspace_context_menu)
         layout.addWidget(self.workspace_tree, 1)
+
+        # Initialize placeholder visibility based on current settings
+        try:
+            placeholder_needed = not self._is_valid_directory(self._settings.project_root)
+        except Exception:
+            placeholder_needed = True
+        self.workspace_placeholder_label.setVisible(placeholder_needed)
+        self.workspace_tree.setVisible(not placeholder_needed)
 
         self.source_info_label = QLabel(objectName="MutedLabel")
         self.source_info_label.setWordWrap(True)
@@ -646,6 +690,7 @@ class MainWindow(QMainWindow):
         self.turbo_input = QLineEdit()
         self.turbo_input.setPlaceholderText("Enter Turbo C folder path")
         self.project_input = QLineEdit()
+        self.project_input.setPlaceholderText("Select project folder")
         self.turbo_browse_btn = QPushButton("Select Turbo C Folder")
         self.turbo_browse_btn.clicked.connect(self._on_browse_turbo_root)
         self.project_browse_btn = QPushButton("Browse...")
@@ -678,11 +723,18 @@ class MainWindow(QMainWindow):
         project_row_layout.addWidget(self.project_input, 1)
         project_row_layout.addWidget(self.project_browse_btn)
 
+        # Inline helper label shown under the project input when the path is missing/invalid
+        self.project_helper_label = QLabel("")
+        self.project_helper_label.setObjectName("MutedLabel")
+        self.project_helper_label.setWordWrap(True)
+        self.project_helper_label.setVisible(False)
+
         form.addRow(turbo_row)
         self.project_root_row_label = QLabel("Project root")
         self.project_root_row_label.setVisible(True)
         self.project_root_row_label.setObjectName("")
         form.addRow(self.project_root_row_label, project_row)
+        form.addRow("", self.project_helper_label)
         self.project_root_row_widget = project_row
         dosbox_row = QWidget()
         dosbox_row_layout = QHBoxLayout(dosbox_row)
@@ -706,13 +758,14 @@ class MainWindow(QMainWindow):
         return self.settings_panel
 
     def _build_settings_dialog(self) -> QDialog:
-        dialog = QDialog(self)
+        dialog = QDialog()
         dialog.setWindowTitle("Settings")
         dialog.setWindowIcon(self.windowIcon())
         dialog.setWindowFlag(Qt.WindowType.Window, True)
         dialog.setWindowFlag(Qt.WindowType.Tool, False)
         dialog.setModal(False)
         dialog.setMinimumWidth(self._scaled(520))
+        dialog.setSizeGripEnabled(True)
 
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(12, 12, 12, 12)
@@ -724,7 +777,6 @@ class MainWindow(QMainWindow):
 
     def _configure_settings_dialog_for_startup(self) -> None:
         self.settings_dialog.hide()
-        self.settings_dialog.setParent(None)
         self.settings_dialog.setWindowFlag(Qt.WindowType.Tool, False)
         self.settings_dialog.setWindowFlag(Qt.WindowType.Window, True)
         self.settings_dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
@@ -740,10 +792,11 @@ class MainWindow(QMainWindow):
             self.project_root_row_widget.setVisible(False)
         if hasattr(self, "fullscreen_output_checkbox"):
             self.fullscreen_output_checkbox.setVisible(False)
+        # Mark settings dialog as startup-mode so pickers can default to C:\
+        self._settings_dialog_startup_mode = True
 
     def _restore_settings_dialog_defaults(self) -> None:
         self.settings_dialog.hide()
-        self.settings_dialog.setParent(self)
         self.settings_dialog.setWindowFlag(Qt.WindowType.Tool, False)
         self.settings_dialog.setWindowFlag(Qt.WindowType.Window, True)
         self.settings_dialog.setWindowModality(Qt.WindowModality.NonModal)
@@ -759,6 +812,8 @@ class MainWindow(QMainWindow):
             self.project_root_row_widget.setVisible(True)
         if hasattr(self, "fullscreen_output_checkbox"):
             self.fullscreen_output_checkbox.setVisible(True)
+        # Clear startup-mode flag
+        self._settings_dialog_startup_mode = False
 
     def _is_valid_directory(self, path_text: str) -> bool:
         if not str(path_text).strip():
@@ -875,9 +930,42 @@ class MainWindow(QMainWindow):
         if candidate and Path(candidate).expanduser().is_dir():
             start_dir = candidate
         else:
-            start_dir = "C:/"
-        selected = QFileDialog.getExistingDirectory(self, title, start_dir)
-        return selected.strip()
+            # Do not force a specific root when the initial path is invalid; allow the
+            # file dialog to open at the platform default instead of forcing C:/. This
+            # avoids errors when the stored project/turbo path is missing or malformed.
+            start_dir = ""
+            # If the settings dialog is shown in startup mode, default to C:/ so
+            # first-run users are presented with the system root as requested.
+            try:
+                if getattr(self, "_settings_dialog_startup_mode", False):
+                    start_dir = "C:/"
+            except Exception:
+                pass
+        # If the settings dialog is visible, parent the file dialog to it and
+        # temporarily make the settings dialog non-modal so the native picker
+        # appears on top instead of behind the settings window.
+        parent_widget = self
+        restore_modality = None
+        try:
+            if hasattr(self, "settings_dialog") and self.settings_dialog.isVisible():
+                parent_widget = self.settings_dialog
+                try:
+                    restore_modality = self.settings_dialog.windowModality()
+                    if restore_modality != Qt.WindowModality.NonModal:
+                        self.settings_dialog.setWindowModality(Qt.WindowModality.NonModal)
+                        # Ensure the dialog is raised so the file picker will be on top.
+                        self.settings_dialog.raise_()
+                except Exception:
+                    restore_modality = None
+
+            selected = QFileDialog.getExistingDirectory(parent_widget, title, start_dir)
+            return selected.strip()
+        finally:
+            if restore_modality is not None:
+                try:
+                    self.settings_dialog.setWindowModality(restore_modality)
+                except Exception:
+                    pass
 
     def _default_project_root_for_turbo_root(self, turbo_root: str) -> str:
         turbo_root_text = turbo_root.strip()
@@ -923,19 +1011,18 @@ class MainWindow(QMainWindow):
 
         needs_turbo_root = not self._is_valid_directory(self._settings.turboc_root)
         needs_project_root = not self._is_valid_directory(self._settings.project_root)
-        if not needs_turbo_root and not needs_project_root:
+        # Only block startup for a missing Turbo C folder. If Turbo C is already
+        # configured, let the app start and surface the missing project folder in
+        # the Explorer placeholder instead of showing the first-run modal.
+        if not needs_turbo_root:
             return
 
         self._startup_prompt_shown = True
-        self.settings_dialog.setUpdatesEnabled(False)
         if hasattr(self, "save_settings_btn"):
             self.save_settings_btn.setText("Launch App")
         self._apply_settings_to_form()
-        self._update_status("Select Turbo C Folder and project directory")
-        if needs_turbo_root:
-            self.turbo_input.setFocus()
-        else:
-            self.project_input.setFocus()
+        self._update_status("Select Turbo C Folder")
+        self.turbo_input.setFocus()
         
         # Configure for startup modal behavior
         self._configure_settings_dialog_for_startup()
@@ -948,12 +1035,10 @@ class MainWindow(QMainWindow):
             self.settings_dialog.show()
             self.settings_dialog.raise_()
             self.settings_dialog.activateWindow()
-            QTimer.singleShot(0, lambda: self.settings_dialog.setUpdatesEnabled(True))
             self.settings_dialog.exec()
         finally:
             self.settings_dialog.setWindowModality(Qt.WindowModality.NonModal)
             self.settings_dialog.setModal(False)
-            self.settings_dialog.setUpdatesEnabled(True)
             self._restore_settings_dialog_defaults()
 
     def _build_editor_card(self) -> QFrame:
@@ -1508,6 +1593,15 @@ class MainWindow(QMainWindow):
         try:
             self.turbo_input.setText(self._settings.turboc_root.replace("\\", "/"))
             self.project_input.setText(self._settings.project_root.replace("\\", "/"))
+            # Update inline helper visibility for project root validity
+            try:
+                if not self._is_valid_directory(self._settings.project_root):
+                    self.project_helper_label.setText("Project root is missing or invalid. You can continue without it and set it later.")
+                    self.project_helper_label.setVisible(True)
+                else:
+                    self.project_helper_label.setVisible(False)
+            except Exception:
+                self.project_helper_label.setVisible(False)
         finally:
             self.turbo_input.blockSignals(False)
             self.project_input.blockSignals(False)
@@ -1554,6 +1648,15 @@ class MainWindow(QMainWindow):
         self.workspace_tree.setRootIndex(root_index)
         self.workspace_tree.expand(root_index)
         self._refresh_action_states()
+        # Show a placeholder when there is no valid project root configured
+        try:
+            placeholder_needed = not self._is_valid_directory(self._settings.project_root)
+        except Exception:
+            placeholder_needed = True
+        if hasattr(self, "workspace_placeholder_label"):
+            self.workspace_placeholder_label.setVisible(placeholder_needed)
+        if hasattr(self, "workspace_tree"):
+            self.workspace_tree.setVisible(not placeholder_needed)
 
     def _toggle_settings_panel(self) -> None:
         if self.settings_dialog.isVisible():
@@ -1562,13 +1665,14 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "save_settings_btn"):
             self.save_settings_btn.setText("Save Settings")
-        self.settings_dialog.setUpdatesEnabled(False)
+        self.settings_dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+        self.settings_dialog.setModal(True)
+        self.settings_dialog.setStyleSheet(self.styleSheet())
         self._apply_settings_to_form()
         self._position_settings_dialog()
         self.settings_dialog.show()
         self.settings_dialog.raise_()
         self.settings_dialog.activateWindow()
-        QTimer.singleShot(0, lambda: self.settings_dialog.setUpdatesEnabled(True))
         self._update_status("Settings open")
 
     def _position_settings_dialog(self) -> None:
@@ -2469,8 +2573,27 @@ class MainWindow(QMainWindow):
         settings = self._collect_settings()
         errors = settings.validate()
         if errors:
-            self._show_error("Cannot save settings", "\n".join(errors))
-            return
+            # Treat project-root related validation messages as non-blocking: allow
+            # the user to save settings even if the Project root is missing or invalid.
+            non_blocking = [e for e in errors if "Project root" in e or "Project root path" in e or "Project root directory" in e]
+            blocking = [e for e in errors if e not in non_blocking]
+            if blocking:
+                self._show_error("Cannot save settings", "\n".join(blocking))
+                return
+            # If only project-root errors exist, show an inline helper and allow save.
+            try:
+                self.project_helper_label.setText("Project root is missing or invalid. You can continue without it and set it later from Settings.")
+                self.project_helper_label.setVisible(True)
+            except Exception:
+                # Fall back to modal warning if inline helper cannot be shown.
+                try:
+                    QMessageBox.warning(
+                        self,
+                        "Project root missing",
+                        "Project root is missing or invalid. You can continue without a project root; set it later from Settings.",
+                    )
+                except Exception:
+                    self._show_error("Project root missing", "Project root is missing or invalid. You can continue without a project root; set it later from Settings.")
         self._storage.save(settings)
         self._settings = settings
         self._update_manager.set_auto_update_enabled(settings.auto_update)
@@ -2552,7 +2675,7 @@ class MainWindow(QMainWindow):
             self._settings.dosbox_exe,
             self._settings.turboc_root,
             self._settings.project_root,
-            str(source_argument),
+            str(source.resolve()),
         )
         parsed = parse_diagnostics(result.output)
         error_count = sum(1 for item in parsed if item.severity == Severity.ERROR)
@@ -2917,12 +3040,41 @@ class MainWindow(QMainWindow):
             self._refresh_update_dialog_content()
 
     def shutdown(self) -> None:
-        self._dosbox_service.stop_session()
+        try:
+            self._dosbox_service.stop_session()
+        except Exception as exc:  # pragma: no cover - defensive shutdown handling
+            try:
+                ERROR_HANDLER.report_nonfatal("Shutdown error", exc)
+            except Exception:
+                pass
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if not self._flush_pending_auto_save():
-            event.ignore()
-            return
-        self._save_window_geometry()
-        self._dosbox_service.stop_session()
-        super().closeEvent(event)
+        try:
+            if not self._flush_pending_auto_save():
+                event.ignore()
+                return
+            try:
+                self._save_window_geometry()
+            except Exception as exc:  # pragma: no cover - defensive
+                try:
+                    ERROR_HANDLER.report_nonfatal("Save window geometry failed", exc)
+                except Exception:
+                    pass
+            try:
+                self._dosbox_service.stop_session()
+            except Exception as exc:  # pragma: no cover - defensive
+                try:
+                    ERROR_HANDLER.report_nonfatal("Error stopping DOSBox session", exc)
+                except Exception:
+                    pass
+        except Exception as exc:  # pragma: no cover - defensive
+            try:
+                ERROR_HANDLER.report_nonfatal("Error during closeEvent", exc)
+            except Exception:
+                pass
+        finally:
+            try:
+                super().closeEvent(event)
+            except Exception:
+                # If the base closeEvent raises, ensure we don't propagate.
+                pass

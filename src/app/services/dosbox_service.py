@@ -14,6 +14,56 @@ class DosBoxService:
         self._process: subprocess.Popen[str] | None = None
         self.state = SessionState.STOPPED
 
+    def _resolve_turbo_layout_root(self, turboc_root: str) -> Path | None:
+        turbo_path = Path(turboc_root).resolve()
+        if not turbo_path.exists() or not turbo_path.is_dir():
+            return None
+
+        candidate_roots = [turbo_path]
+        candidate_roots.extend(child for child in turbo_path.iterdir() if child.is_dir())
+
+        def looks_like_layout(layout_root: Path) -> bool:
+            bin_dir = layout_root / "BIN"
+            return (
+                bin_dir.is_dir()
+                and (bin_dir / "TCC.EXE").is_file()
+                and (bin_dir / "TC.EXE").is_file()
+                and (layout_root / "INCLUDE").is_dir()
+                and (layout_root / "LIB").is_dir()
+            )
+
+        for candidate in candidate_roots:
+            if looks_like_layout(candidate):
+                return candidate
+
+        for tcc_path in turbo_path.rglob("TCC.EXE"):
+            if not tcc_path.is_file():
+                continue
+            layout_root = tcc_path.parent.parent
+            if layout_root.exists() and looks_like_layout(layout_root):
+                return layout_root
+
+        for tc_path in turbo_path.rglob("TC.EXE"):
+            if not tc_path.is_file():
+                continue
+            layout_root = tc_path.parent.parent
+            if layout_root.exists() and (layout_root / "BIN" / "TCC.EXE").is_file():
+                return layout_root
+
+        return None
+
+    def _dos_turbo_layout_root(self, turboc_root: str, layout_root: Path) -> str:
+        selected_root = Path(turboc_root).resolve()
+        try:
+            relative_layout = layout_root.resolve().relative_to(selected_root)
+        except ValueError:
+            relative_layout = Path()
+
+        if not relative_layout.parts:
+            return "C:\\TC"
+
+        return f"C:\\TC\\{relative_layout.as_posix().replace('/', '\\')}"
+
     def _compatibility_root(self, turboc_root: str, project_root: str) -> Path:
         turbo_path = Path(turboc_root).resolve()
         project_path = Path(project_root).resolve()
@@ -34,7 +84,37 @@ class DosBoxService:
             if not self._create_directory_link(alias_path, target_path):
                 raise OSError(f"Unable to create DOSBox alias {alias_name} -> {target_path}")
 
+        layout_root = self._resolve_turbo_layout_root(turboc_root)
+        if layout_root is not None:
+            graphics_driver_root = self._resolve_graphics_driver_root(turbo_path, layout_root)
+            if graphics_driver_root is not None:
+                graphics_alias = turbo_path / "BGI"
+                if not graphics_alias.exists() and not self._create_directory_link(graphics_alias, graphics_driver_root):
+                    raise OSError(f"Unable to create DOSBox graphics alias BGI -> {graphics_driver_root}")
+
         return root
+
+    def _resolve_graphics_driver_root(self, turbo_path: Path, layout_root: Path) -> Path | None:
+        candidate_roots = [layout_root, turbo_path]
+        candidate_roots.extend(child for child in layout_root.iterdir() if child.is_dir())
+        candidate_roots.extend(child for child in turbo_path.iterdir() if child.is_dir())
+
+        for candidate in candidate_roots:
+            bgi_dir = candidate / "BGI"
+            if bgi_dir.is_dir():
+                return bgi_dir
+
+        for search_root in candidate_roots:
+            for bgi_dir in search_root.rglob("BGI"):
+                if bgi_dir.is_dir():
+                    return bgi_dir
+
+        for search_root in candidate_roots:
+            for driver_file in search_root.rglob("EGAVGA.BGI"):
+                if driver_file.is_file():
+                    return driver_file.parent
+
+        return None
 
     def _create_directory_link(self, link_path: Path, target_path: Path) -> bool:
         try:
@@ -60,15 +140,20 @@ class DosBoxService:
             return ActionResult(ok=True, output="DOSBox session already running.")
 
         dosbox_path = self._resolve_dosbox_path(dosbox_exe, turboc_root)
-        turbo_path = Path(turboc_root)
         proj_path = Path(project_root)
+        layout_root = self._resolve_turbo_layout_root(turboc_root)
 
         if dosbox_path is None:
             self.state = SessionState.ERROR
             return ActionResult(ok=False, output="Unable to locate DOSBox.exe from the Turbo C root.")
 
+        if layout_root is None:
+            self.state = SessionState.ERROR
+            return ActionResult(ok=False, output="Unable to locate a valid Turbo C BIN/INCLUDE/LIB layout under the selected Turbo C root.")
+
         self.state = SessionState.STARTING
         compatibility_root = self._compatibility_root(turboc_root, project_root)
+        dos_turbo_root = self._dos_turbo_layout_root(turboc_root, layout_root)
         commands = [
             str(dosbox_path),
             "-noconsole",
@@ -79,9 +164,9 @@ class DosBoxService:
             "-c",
             "c:",
             "-c",
-            "cd \\TC\\BIN",
+            f"PATH {dos_turbo_root}\\BIN;%PATH%",
             "-c",
-            "TC.EXE",
+            f"{dos_turbo_root}\\BIN\\TC.EXE",
         ]
 
         try:
@@ -96,7 +181,6 @@ class DosBoxService:
         except OSError as exc:
             self.state = SessionState.ERROR
             return ActionResult(ok=False, output=f"Failed to start DOSBox: {exc}")
-
     def stop_session(self) -> ActionResult:
         if not self._process or self._process.poll() is not None:
             self._process = None
@@ -156,19 +240,14 @@ class DosBoxService:
             return None
 
         safe_lines: list[str] = []
-        blocked_events = {"key_altenter", "key_ctrlesc", "key_ctrlesc"}
+        blocked_events = {"key_altenter", "key_ctrlesc"}
         for line in content.splitlines():
             stripped = line.strip()
             if stripped.startswith("key_"):
                 event_name = stripped.split()[0]
                 if event_name in blocked_events:
                     continue
-                # Keep DOSBox function keys available, suppress most key events to
-                # reduce accidental host-shortcut leakage into DOS programs.
-                if event_name.startswith("key_f"):
-                    safe_lines.append(line)
-                else:
-                    safe_lines.append(event_name)
+                safe_lines.append(line)
             else:
                 safe_lines.append(line)
 
@@ -178,7 +257,9 @@ class DosBoxService:
                 "[sdl]\n"
                 "usescancodes=false\n"
                 f"fullscreen={'true' if fullscreen else 'false'}\n"
+                "fullresolution=desktop\n"
                 f"windowresolution={'1024x768' if not fullscreen else 'desktop'}\n"
+                "output=ddraw\n"
                 f"mapperfile={safe_mapper_path}\n",
                 encoding="utf-8",
             )

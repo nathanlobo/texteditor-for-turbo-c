@@ -10,6 +10,7 @@ import threading
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from cryptography.exceptions import InvalidSignature
@@ -19,7 +20,7 @@ from PySide6.QtCore import QObject, Signal
 from ..config.paths import local_program_install_dir, updates_dir
 
 
-_RELEASES_URL = "https://api.github.com/repos/nathanlobo/texteditor-for-turbo-c/releases/latest"
+_DEFAULT_RELEASES_URL = "https://api.github.com/repos/nathanlobo/texteditor-for-turbo-c/releases/latest"
 
 
 @dataclass(slots=True)
@@ -186,8 +187,9 @@ class UpdateManager(QObject):
                 self._work_lock.release()
 
     def _fetch_latest_release_asset(self) -> ReleaseAsset | None:
+        releases_url = os.environ.get("TURBOCEDITOR_RELEASES_URL", "").strip() or _DEFAULT_RELEASES_URL
         request = Request(
-            _RELEASES_URL,
+            releases_url,
             headers={
                 "Accept": "application/vnd.github+json",
                 "User-Agent": "TurboCEditor-Updater",
@@ -195,8 +197,18 @@ class UpdateManager(QObject):
             },
         )
 
-        with urlopen(request, timeout=20) as response:
-            payload = response.read().decode("utf-8")
+        try:
+            with urlopen(request, timeout=20) as response:
+                payload = response.read().decode("utf-8")
+        except HTTPError as exc:
+            if exc.code == 404:
+                raise RuntimeError(
+                    "GitHub release endpoint returned 404. Verify repository name, release visibility, and that at least one published release exists. "
+                    f"URL: {releases_url}"
+                ) from exc
+            raise RuntimeError(f"GitHub API request failed with HTTP {exc.code}. URL: {releases_url}") from exc
+        except URLError as exc:
+            raise RuntimeError(f"Unable to reach GitHub update endpoint: {releases_url}. {exc}") from exc
 
         data = json.loads(payload)
         tag_name = str(data.get("tag_name", "")).strip()
