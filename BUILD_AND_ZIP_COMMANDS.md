@@ -15,12 +15,6 @@ python -m pip install pyinstaller
 pyinstaller --noconfirm --clean TurboCEditor.spec
 ```
 
-## 3. Zip the built app folder
-
-```powershell
-s
-```
-
 ## Output paths
 
 - Executable: `dist/TurboCEditor/TurboCEditor.exe`
